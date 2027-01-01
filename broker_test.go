@@ -96,6 +96,10 @@ func TestBrokerFakeLSP(t *testing.T) {
 				_ = os.WriteFile(filepath.Join(root, "request-seen"), []byte("ok"), 0600)
 				continue
 			}
+			if data, err := os.ReadFile(filepath.Join(root, "hover-delay")); err == nil {
+				delay, _ := time.ParseDuration(string(data))
+				time.Sleep(delay)
+			}
 			var params struct {
 				TextDocument struct {
 					URI string `json:"uri"`
@@ -432,7 +436,7 @@ func TestOwnerLockHelper(t *testing.T) {
 	}
 }
 
-func TestSupervisorQueueHasTotalDeadline(t *testing.T) {
+func TestSupervisorQueueWaitIsBounded(t *testing.T) {
 	s, err := newServer(&config{requestTimeout: 30 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
@@ -449,6 +453,55 @@ func TestSupervisorQueueHasTotalDeadline(t *testing.T) {
 	result, err := handler(context.Background(), mcp.CallToolRequest{})
 	if err != nil || result == nil || !result.IsError || called || time.Since(started) > time.Second {
 		t.Fatalf("queue deadline failed: %v %v called=%t", result, err, called)
+	}
+}
+
+// Two calls that each fit the request timeout, but not together: the second
+// one's wait must neither fail it nor abort the healthy LSP.
+func TestQueueWaitDoesNotCountAgainstExecution(t *testing.T) {
+	binary := buildBrokerBinary(t)
+	root, state := t.TempDir(), t.TempDir()
+	t.Setenv("BROKER_FAKE_ROOT", root)
+	t.Cleanup(func() { cleanupTestBroker(t, state) })
+	document := filepath.Join(root, "main.go")
+	if err := os.WriteFile(document, []byte("slow-content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "hover-delay"), []byte("1400ms"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	outcomes := make(chan error, 2)
+	started := time.Now()
+	for range 2 {
+		client, err := startTestAdapter(binary, root, state, "--request-timeout", "2s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.close(t)
+		if err = client.initialize(); err != nil {
+			t.Fatal(err)
+		}
+		started = time.Now()
+		go func() {
+			response, err := client.exchange(2, "tools/call", map[string]any{"name": "hover", "arguments": map[string]any{"filePath": document, "line": 1, "column": 1}})
+			if err == nil && !strings.Contains(responseText(response), "slow-content") {
+				err = fmt.Errorf("slow hover failed: %v", response)
+			}
+			outcomes <- err
+		}()
+	}
+	for range 2 {
+		if err := <-outcomes; err != nil {
+			t.Error(err)
+		}
+	}
+	if elapsed := time.Since(started); elapsed < 2*time.Second {
+		t.Fatalf("calls did not exceed one request timeout together: %s", elapsed)
+	}
+	// An aborted LSP would be replaced by the watchdog within about a second.
+	time.Sleep(1500 * time.Millisecond)
+	if pids := startedPIDs(root); len(pids) != 1 {
+		t.Fatalf("queue wait restarted a healthy LSP: %v", pids)
 	}
 }
 
@@ -539,5 +592,28 @@ func TestBrokerIdentitySeparatesWorktreesAndLSPConfiguration(t *testing.T) {
 	different, err = brokerIdentity(a)
 	if err != nil || different == first {
 		t.Fatalf("different LSP environment shared state: %v", err)
+	}
+}
+
+func TestBrokerIdentityIgnoresOnlyCodexShimDirectory(t *testing.T) {
+	c := &config{workspaceDir: t.TempDir(), lspCommand: os.Args[0]}
+	applyDefaults(c)
+	tools, other := t.TempDir(), t.TempDir()
+	identity := func(dirs ...string) string {
+		t.Helper()
+		t.Setenv("PATH", strings.Join(dirs, string(os.PathListSeparator)))
+		key, err := brokerIdentity(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	shims := filepath.Join(t.TempDir(), "tmp", "arg0-windows")
+	first := identity(filepath.Join(shims, "codex-arg0iY0x5J"), tools)
+	if identity(filepath.Join(shims, "Codex-Arg0Zz9Qa1"), tools) != first || identity(tools) != first {
+		t.Fatal("random Codex shim directory separated the brokers")
+	}
+	if identity(filepath.Join(shims, "codex-arg0iY0x5J"), other) == first || identity(shims, tools) == first {
+		t.Fatal("different real PATH directory shared a broker")
 	}
 }

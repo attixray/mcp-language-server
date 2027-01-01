@@ -13,6 +13,9 @@ import (
 func initializeTypescriptLanguageServer(ctx context.Context, client *Client, workspaceDir string) error {
 	lspLogger.Info("Initializing TypeScript language server with workspace: %s", workspaceDir)
 
+	// The server learns about the project's files only from open documents.
+	client.keepOpen.Store(true)
+
 	// First, open all TypeScript files in the workspace
 	if err := openAllTypeScriptFiles(ctx, client, workspaceDir); err != nil {
 		return fmt.Errorf("failed to open TypeScript files: %w", err)

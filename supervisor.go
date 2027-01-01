@@ -17,6 +17,10 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 )
 
+// Beyond this many open documents the least recently used ones are closed, so
+// that the memory of a long-lived language server stays bounded.
+const maxOpenFiles = 32
+
 type supervisor struct {
 	gate         chan struct{}
 	paths        []string
@@ -67,14 +71,14 @@ func (s *mcpServer) supervisedTool(next server.ToolHandlerFunc) server.ToolHandl
 		if request.Params.Name == "lsp_status" {
 			return next(parent, request)
 		}
-		ctx, cancel := context.WithTimeout(parent, s.config.requestTimeout)
-		defer cancel()
+		queueCtx, cancelQueue := context.WithTimeout(parent, s.config.requestTimeout)
+		defer cancelQueue()
 		queued := time.Now()
 		s.supervisor.queued.Add(1)
 		select {
 		case s.supervisor.gate <- struct{}{}:
 			s.supervisor.queued.Add(-1)
-		case <-ctx.Done():
+		case <-queueCtx.Done():
 			s.supervisor.queued.Add(-1)
 			coreLogger.Warn("Tool %s queue deadline after %s", request.Params.Name, time.Since(queued))
 			return mcp.NewToolResultError("LSP queue wait expired; retry when the workspace is available"), nil
@@ -86,9 +90,13 @@ func (s *mcpServer) supervisedTool(next server.ToolHandlerFunc) server.ToolHandl
 		if s.supervisor.poisoned.Load() {
 			return mcp.NewToolResultError("LSP worker did not stop; broker requires restart"), nil
 		}
-		if err := ctx.Err(); err != nil {
+		if err := queueCtx.Err(); err != nil {
 			return mcp.NewToolResultError("LSP queue deadline expired"), nil
 		}
+		// Waiting behind other agents says nothing about the LSP's health, so the
+		// execution deadline, whose expiry aborts the LSP, starts only here.
+		ctx, cancel := context.WithTimeout(parent, s.config.requestTimeout)
+		defer cancel()
 		if err := s.ensureLSP(ctx); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
@@ -123,6 +131,10 @@ func (s *mcpServer) supervisedTool(next server.ToolHandlerFunc) server.ToolHandl
 				client.Abort()
 				s.dumpDiagnostic("tool deadline", client)
 				return mcp.NewToolResultError("LSP operation exceeded its deadline; verify mutation results before retrying"), nil
+			}
+			// The gate is still held and the worker is done: no tool uses a document.
+			if err := client.CloseLeastRecentlyUsed(ctx, maxOpenFiles); err != nil {
+				coreLogger.Warn("Cannot close unused documents: %v", err)
 			}
 			return result.result, result.err
 		case <-ctx.Done():

@@ -92,6 +92,9 @@ func brokerIdentity(c *config) (string, error) {
 		if strings.HasPrefix(upper, "CODEX_") || upper == "PWD" || upper == "OLDPWD" || upper == "SHLVL" || upper == "_" {
 			continue
 		}
+		if upper == "PATH" {
+			value = name + "=" + withoutCodexShims(value[len(name)+1:])
+		}
 		env = append(env, value)
 	}
 	sort.Strings(env)
@@ -101,6 +104,18 @@ func brokerIdentity(c *config) (string, error) {
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// Codex puts a random per-process directory (codex-arg0XXXXXX) in PATH. It holds
+// only Codex's own command shims, and would give every agent its own broker.
+func withoutCodexShims(path string) string {
+	kept := []string{}
+	for _, dir := range filepath.SplitList(path) {
+		if !strings.HasPrefix(strings.ToLower(filepath.Base(dir)), "codex-arg0") {
+			kept = append(kept, dir)
+		}
+	}
+	return strings.Join(kept, string(os.PathListSeparator))
 }
 func randomToken() (string, error) {
 	b := make([]byte, 32)
@@ -343,7 +358,9 @@ func serveBrokerConnection(parent context.Context, conn net.Conn, s *mcpServer, 
 			}
 			continue
 		}
-		requestCtx, stop := context.WithTimeout(ctx, s.config.requestTimeout)
+		// A tool call may use requestTimeout twice, in the queue and executing. The
+		// supervisor enforces both; the margin lets it report its own errors first.
+		requestCtx, stop := context.WithTimeout(ctx, 2*s.config.requestTimeout+5*time.Second)
 		requestCtx = context.WithValue(requestCtx, brokerRequestIDKey{}, requestID)
 		requestsMu.Lock()
 		_, duplicate := requests[requestID]

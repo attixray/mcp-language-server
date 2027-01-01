@@ -26,8 +26,9 @@ on `127.0.0.1`. Loopback TCP provides the same implementation on all three targe
 platforms; this is not an externally accessible MCP service. Unix directories
 and state files use owner-only permissions; Windows uses the user-cache ACLs.
 Each configuration has a separate descriptor/log. The key includes canonical
-workspace and LSP paths, arguments, environment (excluding `CODEX_*` IDs and
-shell bookkeeping), executable build identity and supervision settings.
+workspace and LSP paths, arguments, environment (excluding `CODEX_*` IDs, shell
+bookkeeping and the random per-process `codex-arg0*` directory that Codex puts in
+`PATH`), executable build identity and supervision settings.
 Different worktrees or effective configurations cannot share document state.
 
 Tool operations are serialized, including document synchronization and workspace
@@ -36,8 +37,15 @@ clients' LSP. Active response waits send `$/cancelRequest`, ignore late replies,
 and preserve the shared process. A started frame finishes under its original
 deadline even if its session disconnects; an actually blocked write can still
 abort that generation. The broker stops after the last connection has been gone
-for the idle timeout. Shared brokers are independent of the first adapter's parent;
-adapters themselves still monitor their parent and stdin EOF.
+for the idle timeout. The broker is a child process of the adapter that started it.
+It survives that adapter's normal exit, but not the termination of the client's
+whole job object or process tree; the other adapters then reconnect (see below).
+Adapters themselves still monitor their parent and stdin EOF.
+
+At most 32 documents stay open between tool calls. After a call the least recently
+used ones beyond that are closed, so that the LSP can free their memory; a call
+never loses a document that it is using. TypeScript servers are exempt, because
+they know the project only from its open documents.
 
 External editors/build tools do not participate in this queue. Rename validates
 its disk snapshots, but cannot make external filesystem writers transactional.
@@ -49,7 +57,7 @@ editor's independent LSP or solve that server's external cache/build locks.
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--shared` | `true` | Share a supervised broker |
-| `--request-timeout` | `60s` | Total tool budget, including queueing/recovery |
+| `--request-timeout` | `60s` | Queue wait limit and, separately, execution budget including recovery |
 | `--init-timeout` | `120s` | LSP initialization and document restore budget |
 | `--lock-timeout` | `15s` | Broker ownership/startup contention budget |
 | `--idle-timeout` | `2m` | Broker lifetime after last disconnect |
@@ -57,8 +65,12 @@ editor's independent LSP or solve that server's external cache/build locks.
 | `--restart-window` | `5m` | Rolling restart-accounting window |
 | `--broker-dir` | per-user cache | Override state/log/diagnostic directory |
 
-Discovery/startup has a combined `lock-timeout + init-timeout` budget. The tool
-budget includes waiting behind other agents and recovering a failed LSP.
+Discovery/startup has a combined `lock-timeout + init-timeout` budget. A tool call
+may wait behind other agents for up to `request-timeout`; when that expires it
+returns an error and the LSP is left alone. Execution then has a fresh
+`request-timeout`, which includes recovering a failed LSP and whose expiry aborts
+the LSP. A call can therefore take up to twice the configured value, and the MCP
+client's own tool timeout should be longer than that.
 Waiting for a writer/file-sync gate observes cancellation. A blocked OS pipe
 write closes that generation's stream and process tree, instead of abandoning
 a goroutine that could later emit a partial frame. EOF releases pending calls.
@@ -109,16 +121,27 @@ the broker is killed. Linux/macOS use process groups for controlled termination;
 SIGKILL of the broker itself bypasses its cleanup, so use normal termination
 signals on those platforms.
 
-## Broker failure propagation
+## Broker loss and reconnection
 
 Adapters track the IDs of received MCP requests, including requests waiting for
-broker startup. If startup fails or a broker connection closes, each outstanding
-accepted request receives a JSON-RPC error with code `-32001` on stdout. Its
-`error.data` contains `reason`, `outcome_unknown`, `request_replayed` (always
-false) and `broker_log`. Requests whose forwarding started have an uncertain
-outcome: a mutation may have completed before the connection broke. The message
-instructs the caller to restart the adapter and verify file state before retrying
-mutations. Requests never forwarded are identified as not sent.
+broker startup. If a broker connection closes, each request whose forwarding had
+started receives a JSON-RPC error with code `-32001` on stdout. Its `error.data`
+contains `reason`, `outcome_unknown`, `request_replayed` (always false) and
+`broker_log`. The outcome is uncertain: a mutation may have completed before the
+connection broke. The caller can retry, but must verify file state before retrying
+mutations. No tool call is ever replayed.
+
+The adapter then connects again in the same way as at startup: it joins the broker
+that another adapter has started, or acquires the released owner lock and launches
+one. It repeats the client's own `initialize` and `notifications/initialized` to the
+new broker and drops the second answer. An `initialize` that was still unanswered
+is sent again, so the client gets exactly one answer. Requests that were not yet
+sent stay queued and go to the new broker.
+
+The adapter gives up if it cannot connect within the startup budget, or after three
+losses in a row of connections that each lived less than 30 seconds. Every accepted
+request then receives the error above, with the advice to restart the adapter;
+requests never forwarded are identified as not sent.
 
 Complete broker responses are forwarded before EOF is handled; already completed
 IDs do not receive a second response. Numeric IDs use exact correlation, and
@@ -127,12 +150,10 @@ the MCP library's numeric decoding. Invalid/truncated broker frames are not
 copied into the MCP output. Notifications and client responses are not treated
 as pending requests. Tracking and startup buffering have bounded capacities.
 
-On broker failure an adapter also emits a plain stderr diagnosis, even if normal
+When it gives up, an adapter also emits a plain stderr diagnosis, even if normal
 logging is filtered or redirected, and exits nonzero. An idle adapter has no
 request ID to answer, so it reports through stderr and transport closure only.
-The MCP client's presentation of these errors is client-dependent. No adapter
-reconnect or request replay happens automatically. A newly started adapter can
-acquire the released owner lock and launch a replacement broker.
+The MCP client's presentation of these errors is client-dependent.
 
 Reporting has a two-second total grace period; an unread stdout pipe is closed
 to release a blocked write. On Unix, the adapter uses a nonblocking, runtime-
@@ -159,7 +180,7 @@ directory, not a network filesystem or directory shared with other users.
 
 Real subprocess tests cover simultaneous agent startup, independent request-ID
 spaces, active request cancellation/disconnect, stale descriptor authentication,
-failed-startup retry, broker-kill propagation to active/idle adapters, startup
+failed-startup retry, reconnection of active/idle adapters after a broker kill, startup
 JSON-RPC errors, truncated broker frames, unread native stdout pipes,
 delayed/stuck applyEdit handlers, a silent LSP, document restore, restart limits,
 mutation non-replay, bounded startup, worktree/configuration identity and kernel

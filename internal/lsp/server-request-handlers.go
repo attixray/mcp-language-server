@@ -172,6 +172,11 @@ func HandleDiagnostics(client *Client, params json.RawMessage) {
 	if metadata.Version != nil && *metadata.Version != openFile.Version {
 		return
 	}
+	if metadata.Version != nil {
+		client.versionedDiagnostics.Store(true)
+	} else if len(diagParams.Diagnostics) == 0 && client.versionedDiagnostics.Load() {
+		return // clangd clears a closed document this way; it may be open again by now.
+	}
 	// Servers may omit the version. Associate those publications with the
 	// synchronized version at receipt; the protocol cannot prove their age.
 	version := openFile.Version

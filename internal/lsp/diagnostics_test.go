@@ -183,3 +183,42 @@ func TestDiagnosticServerCancellationRetryFlag(t *testing.T) {
 		})
 	}
 }
+
+// clangd clears the diagnostics of a closed document with an unversioned empty
+// report, which can arrive after the document was opened again.
+func TestDiagnosticsIgnoreClearingOfClosedDocument(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file.cpp")
+	if err := os.WriteFile(file, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	publish := func(params map[string]any) *Message {
+		params["uri"] = protocol.URIFromPath(file)
+		msg, err := NewNotification("textDocument/publishDiagnostics", params)
+		if err != nil {
+			t.Error(err)
+		}
+		return msg
+	}
+	opens := 0
+	c := diagnosticTestClient(t, func(msg *Message) []*Message {
+		if msg.Method != "textDocument/didOpen" {
+			return nil
+		}
+		report := publish(map[string]any{"version": 1, "diagnostics": []protocol.Diagnostic{{Message: "error"}}})
+		if opens++; opens == 1 {
+			return []*Message{report}
+		}
+		return []*Message{publish(map[string]any{"diagnostics": []protocol.Diagnostic{}}), report}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for range 2 {
+		got, err := c.DiagnosticsForFile(ctx, file)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("broken file reported as clean: %v %v", got, err)
+		}
+		if err = c.CloseFile(ctx, file); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

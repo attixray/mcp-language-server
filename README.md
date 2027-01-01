@@ -378,6 +378,8 @@ replace files a concurrent command-line build is using. See
 On Windows the language server and its child processes exit with their owning
 broker, even when it is killed. Each stdio adapter exits with its parent; the
 shared broker remains available to other adapters until its idle timeout.
+If the broker is killed together with the client that started it, the other
+adapters reconnect to a new one.
 `--shared=false` retains the dedicated bridge/child lifetime.
 
 ## Shared LSP and recovery

@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-func assertAdapterError(t *testing.T, response map[string]any, id any, unknown bool, reason string) {
+func assertAdapterError(t *testing.T, response map[string]any, id any, unknown bool, reason, advice string) {
 	t.Helper()
 	if response["jsonrpc"] != "2.0" || response["id"] != id {
 		t.Fatalf("wrong error identity: %v", response)
@@ -29,7 +29,7 @@ func assertAdapterError(t *testing.T, response map[string]any, id any, unknown b
 	if !ok || data["outcome_unknown"] != unknown || data["request_replayed"] != false || data["reason"] != reason {
 		t.Fatalf("wrong failure semantics: %v", response)
 	}
-	if !strings.Contains(failure["message"].(string), "Restart the MCP adapter") {
+	if !strings.Contains(failure["message"].(string), advice) {
 		t.Fatalf("missing recovery instructions: %v", response)
 	}
 	if unknown && !strings.Contains(failure["message"].(string), "verify file state") {
@@ -58,11 +58,10 @@ func waitFailedAdapter(t *testing.T, client *adapterTestClient) {
 		t.Fatalf("duplicate or unsolicited MCP response after failure: %s %v", raw, err)
 	}
 }
-func TestBrokerKillPropagatesErrorsToActiveAndIdleAdapters(t *testing.T) {
+func TestActiveAndIdleAdaptersSurviveBrokerKill(t *testing.T) {
 	binary := buildBrokerBinary(t)
 	root, state := t.TempDir(), t.TempDir()
 	t.Setenv("BROKER_FAKE_ROOT", root)
-	t.Setenv("LOG_LEVEL", "FATAL") // stderr diagnosis must survive log filtering.
 	t.Cleanup(func() { cleanupTestBroker(t, state) })
 	clients := make([]*adapterTestClient, 3)
 	for i := range clients {
@@ -143,7 +142,7 @@ func TestBrokerKillPropagatesErrorsToActiveAndIdleAdapters(t *testing.T) {
 		if result.err != nil {
 			t.Fatal(result.err)
 		}
-		assertAdapterError(t, result.response, float64(2), true, "connection_lost")
+		assertAdapterError(t, result.response, float64(2), true, "connection_lost", reconnectAdvice)
 	case <-time.After(5 * time.Second):
 		t.Fatal("active request got no broker-loss error")
 	}
@@ -155,17 +154,25 @@ func TestBrokerKillPropagatesErrorsToActiveAndIdleAdapters(t *testing.T) {
 	if err = json.Unmarshal(line, &response); err != nil {
 		t.Fatal(err)
 	}
-	assertAdapterError(t, response, mutationID, true, "connection_lost")
-	// The idle adapter cannot emit a response without a request ID, but still
-	// reports the same stderr diagnosis and nonzero exit.
-	for _, client := range clients {
-		waitFailedAdapter(t, client)
+	assertAdapterError(t, response, mutationID, true, "connection_lost", reconnectAdvice)
+	// Every adapter, active or idle, goes on with one replacement broker and LSP.
+	if err = os.Remove(filepath.Join(root, "stall")); err != nil {
+		t.Fatal(err)
 	}
-	if pids := startedPIDs(root); len(pids) != 1 {
-		t.Fatalf("broker loss replayed work or restarted implicitly: %v", pids)
+	for _, client := range clients {
+		response, err := client.exchange(4, "tools/call", map[string]any{"name": "hover", "arguments": map[string]any{"filePath": document, "line": 1, "column": 1}})
+		if err != nil || !strings.Contains(responseText(response), "initial-content") {
+			t.Fatalf("adapter did not survive the broker loss: %v %v\n%s", response, err, client.errors.String())
+		}
+	}
+	if pids := startedPIDs(root); len(pids) != 2 {
+		t.Fatalf("expected one replacement LSP: %v", pids)
 	}
 	if _, err = os.Stat(filepath.Join(root, "renames")); !os.IsNotExist(err) {
-		t.Fatal("queued mutation executed after broker death")
+		t.Fatal("interrupted mutation was replayed")
+	}
+	for _, client := range clients {
+		client.close(t)
 	}
 }
 
@@ -173,7 +180,7 @@ func TestAdapterStartupFailureRepliesToInitialize(t *testing.T) {
 	binary := buildBrokerBinary(t)
 	root, state := t.TempDir(), t.TempDir()
 	t.Setenv("BROKER_FAKE_ROOT", root)
-	t.Setenv("LOG_LEVEL", "FATAL")
+	t.Setenv("LOG_LEVEL", "FATAL") // stderr diagnosis must survive log filtering.
 	t.Cleanup(func() { cleanupTestBroker(t, state) })
 	if err := os.WriteFile(filepath.Join(root, "stall-init"), []byte("yes"), 0600); err != nil {
 		t.Fatal(err)
@@ -193,107 +200,231 @@ func TestAdapterStartupFailureRepliesToInitialize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertAdapterError(t, response, float64(1), false, "startup_failed")
+	assertAdapterError(t, response, float64(1), false, "startup_failed", restartAdvice)
 	waitFailedAdapter(t, client)
 }
 
-func TestAdapterRejectsTruncatedBrokerFrameWithoutDuplicatingCompletedRequests(t *testing.T) {
-	dir, key := t.TempDir(), "framing"
+// startFakeBrokerAdapter runs an adapter in this process. Each connection is
+// served by the next handler and closed when that returns. The held owner lock
+// keeps the adapter from spawning a real broker.
+func startFakeBrokerAdapter(t *testing.T, handlers ...func(net.Conn, *bufio.Reader)) *fakeBrokerClient {
+	t.Helper()
+	dir, key := t.TempDir(), "fake"
+	owner, err := tryOwnerLock(filepath.Join(dir, key+".lock"))
+	if err != nil || owner == nil {
+		t.Fatalf("lock: %v", err)
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = listener.Close() }()
-	token := strings.Repeat("a", 64)
-	data, _ := json.Marshal(brokerEndpoint{Protocol: brokerProtocol, Key: key, PID: 12345, Address: listener.Addr().String(), Token: token})
+	data, _ := json.Marshal(brokerEndpoint{Protocol: brokerProtocol, Key: key, PID: 12345, Address: listener.Addr().String(), Token: strings.Repeat("a", 64)})
 	if err = os.WriteFile(filepath.Join(dir, key+".json"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	serverDone := make(chan error, 1)
+	client := &fakeBrokerClient{t: t, done: make(chan error, 1)}
+	served := make(chan struct{})
 	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			serverDone <- err
-			return
-		}
-		defer func() { _ = conn.Close() }()
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-		reader := bufio.NewReader(conn)
-		if _, err = reader.ReadString('\n'); err != nil {
-			serverDone <- err
-			return
-		}
-		if _, err = fmt.Fprint(conn, "OK\n"); err != nil {
-			serverDone <- err
-			return
-		}
-		if _, err = reader.ReadBytes('\n'); err != nil {
-			serverDone <- err
-			return
-		}
-		// Normalize 1.0 to 1 as the real MCP server does.
-		if _, err = fmt.Fprintln(conn, `{"jsonrpc":"2.0","id":1,"result":{}}`); err != nil {
-			serverDone <- err
-			return
-		}
-		for i := 0; i < 2; i++ {
-			if _, err = reader.ReadBytes('\n'); err != nil {
-				serverDone <- err
+		defer close(served)
+		defer func() { _ = listener.Close() }()
+		for _, handler := range handlers {
+			conn, err := listener.Accept()
+			if err != nil {
 				return
 			}
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			reader := bufio.NewReader(conn)
+			if _, err = reader.ReadString('\n'); err == nil {
+				_, _ = fmt.Fprint(conn, "OK\n")
+				handler(conn, reader)
+			}
+			_ = conn.Close()
 		}
-		_, err = fmt.Fprint(conn, `{"jsonrpc":"2.0","id":2,"result":`)
-		serverDone <- err
 	}()
 	input, hostInput := io.Pipe()
 	hostOutput, output := io.Pipe()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	defer func() { _ = hostInput.Close(); _ = hostOutput.Close() }()
-	done := make(chan error, 1)
+	client.input, client.reader = hostInput, bufio.NewReader(hostOutput)
 	go func() {
-		done <- runAdapter(ctx, &config{lockTimeout: time.Second, initTimeout: time.Second}, dir, key, input, output)
+		client.done <- runAdapter(context.Background(), &config{lockTimeout: time.Second, initTimeout: time.Second}, dir, key, input, output)
 	}()
-	reader := bufio.NewReader(hostOutput)
-	if _, err = fmt.Fprintln(hostInput, `{"jsonrpc":"2.0","id":1.0,"method":"ping"}`); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() {
+		_ = hostInput.Close()
+		_ = hostOutput.Close()
+		_ = listener.Close()
+		<-served
+		_ = owner.Close()
+	})
+	return client
+}
+
+type fakeBrokerClient struct {
+	t      *testing.T
+	input  io.WriteCloser
+	reader *bufio.Reader
+	done   chan error
+}
+
+func (c *fakeBrokerClient) send(raw string) {
+	c.t.Helper()
+	if _, err := fmt.Fprintln(c.input, raw); err != nil {
+		c.t.Fatal(err)
 	}
-	line, err := reader.ReadBytes('\n')
-	if err != nil || !strings.Contains(string(line), `"result"`) {
-		t.Fatalf("completed response lost: %s %v", line, err)
+}
+func (c *fakeBrokerClient) receive() map[string]any {
+	c.t.Helper()
+	line, err := c.reader.ReadBytes('\n')
+	if err != nil {
+		c.t.Fatal(err)
 	}
-	for _, request := range []string{`{"jsonrpc":"2.0","id":2,"method":"ping"}`, `{"jsonrpc":"2.0","id":"opaque","method":"ping"}`} {
-		if _, err = fmt.Fprintln(hostInput, request); err != nil {
-			t.Fatal(err)
-		}
+	var response map[string]any
+	if err = json.Unmarshal(line, &response); err != nil {
+		c.t.Fatalf("partial broker frame corrupted MCP output: %s %v", line, err)
 	}
+	return response
+}
+
+// finish ends the client session and requires that nothing more was sent to it.
+func (c *fakeBrokerClient) finish() {
+	c.t.Helper()
+	_ = c.input.Close()
+	if raw, err := c.reader.ReadBytes('\n'); len(raw) != 0 || !errors.Is(err, io.EOF) {
+		c.t.Fatalf("unexpected trailing output: %s %v", raw, err)
+	}
+	if err := <-c.done; err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+const testInitialize = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"original"}}}`
+const testInitialized = `{"jsonrpc":"2.0","method":"notifications/initialized"}`
+
+// expectFrame is for broker goroutines, which must not call t.Fatal.
+func expectFrame(t *testing.T, reader *bufio.Reader, want string) {
+	if line, err := reader.ReadString('\n'); err != nil || strings.TrimSpace(line) != want {
+		t.Errorf("broker received %q %v, want %s", line, err, want)
+	}
+}
+func answer(conn net.Conn, id string) {
+	_, _ = fmt.Fprintln(conn, `{"jsonrpc":"2.0","id":`+id+`,"result":{}}`)
+}
+
+func TestAdapterRejectsTruncatedBrokerFrameWithoutDuplicatingCompletedRequests(t *testing.T) {
+	client := startFakeBrokerAdapter(t, func(conn net.Conn, reader *bufio.Reader) {
+		_, _ = reader.ReadString('\n')
+		answer(conn, "1") // Normalize 1.0 to 1 as the real MCP server does.
+		_, _ = reader.ReadString('\n')
+		_, _ = reader.ReadString('\n')
+		_, _ = fmt.Fprint(conn, `{"jsonrpc":"2.0","id":2,"result":`)
+	}, func(conn net.Conn, reader *bufio.Reader) {
+		expectFrame(t, reader, `{"jsonrpc":"2.0","id":3,"method":"ping"}`)
+		answer(conn, "3")
+		_, _ = reader.ReadString('\n')
+	})
+	client.send(`{"jsonrpc":"2.0","id":1.0,"method":"ping"}`)
+	if response := client.receive(); response["id"] != float64(1) || response["result"] == nil {
+		t.Fatalf("completed response lost: %v", response)
+	}
+	client.send(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+	client.send(`{"jsonrpc":"2.0","id":"opaque","method":"ping"}`)
 	ids := map[any]bool{float64(2): false, "opaque": false}
-	for i := 0; i < 2; i++ {
-		line, err = reader.ReadBytes('\n')
-		if err != nil {
-			t.Fatal(err)
-		}
-		var response map[string]any
-		if err = json.Unmarshal(line, &response); err != nil {
-			t.Fatalf("partial broker frame corrupted MCP output: %s %v", line, err)
-		}
+	for range ids {
+		response := client.receive()
 		id := response["id"]
-		seen, exists := ids[id]
-		if !exists || seen {
+		if seen, exists := ids[id]; !exists || seen {
 			t.Fatalf("duplicate/completed/wrong request ID: %v", response)
 		}
 		ids[id] = true
-		assertAdapterError(t, response, id, true, "connection_lost")
+		assertAdapterError(t, response, id, true, "connection_lost", reconnectAdvice)
 	}
-	if err = <-done; err == nil || !strings.Contains(err.Error(), "truncated JSON") {
-		t.Fatalf("missing truncated-frame diagnosis: %v", err)
+	client.send(`{"jsonrpc":"2.0","id":3,"method":"ping"}`)
+	if response := client.receive(); response["id"] != float64(3) || response["result"] == nil {
+		t.Fatalf("no service after the truncated frame: %v", response)
 	}
-	if err = <-serverDone; err != nil {
-		t.Fatal(err)
+	client.finish()
+}
+
+func TestAdapterReconnectRestoresSessionWithoutReplay(t *testing.T) {
+	queued := make(chan struct{})
+	client := startFakeBrokerAdapter(t, func(conn net.Conn, reader *bufio.Reader) {
+		expectFrame(t, reader, testInitialize)
+		answer(conn, "1")
+		expectFrame(t, reader, testInitialized)
+		_, _ = reader.ReadString('\n') // The tool call; its outcome stays unknown.
+	}, func(conn net.Conn, reader *bufio.Reader) {
+		expectFrame(t, reader, testInitialize)
+		<-queued // The adapter has no usable connection yet.
+		answer(conn, "1")
+		expectFrame(t, reader, testInitialized)
+		expectFrame(t, reader, `{"jsonrpc":"2.0","id":3,"method":"tools/call"}`)
+		answer(conn, "3")
+		_, _ = reader.ReadString('\n')
+	})
+	client.send(testInitialize)
+	if response := client.receive(); response["id"] != float64(1) || response["result"] == nil {
+		t.Fatalf("initialize failed: %v", response)
 	}
-	if raw, err := reader.ReadBytes('\n'); len(raw) != 0 || !errors.Is(err, io.EOF) {
-		t.Fatalf("unexpected trailing output: %s %v", raw, err)
+	client.send(testInitialized)
+	client.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call"}`)
+	assertAdapterError(t, client.receive(), float64(2), true, "connection_lost", reconnectAdvice)
+	client.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call"}`)
+	close(queued)
+	// The next answer is for the queued request, not for the repeated initialize.
+	if response := client.receive(); response["id"] != float64(3) || response["result"] == nil {
+		t.Fatalf("queued request was not served: %v", response)
 	}
+	client.finish()
+}
+
+func TestAdapterAnswersInterruptedInitializeOnce(t *testing.T) {
+	client := startFakeBrokerAdapter(t, func(conn net.Conn, reader *bufio.Reader) {
+		expectFrame(t, reader, testInitialize)
+	}, func(conn net.Conn, reader *bufio.Reader) {
+		expectFrame(t, reader, testInitialize)
+		answer(conn, "1")
+		expectFrame(t, reader, `{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+		answer(conn, "2")
+		_, _ = reader.ReadString('\n')
+	})
+	client.send(testInitialize)
+	if response := client.receive(); response["id"] != float64(1) || response["result"] == nil {
+		t.Fatalf("interrupted initialize was not answered: %v", response)
+	}
+	client.send(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+	if response := client.receive(); response["id"] != float64(2) {
+		t.Fatalf("initialize answered twice: %v", response)
+	}
+	client.finish()
+}
+
+func TestAdapterGivesUpAfterRepeatedQuickLosses(t *testing.T) {
+	lose := func(conn net.Conn, reader *bufio.Reader) { expectFrame(t, reader, testInitialize) }
+	serve := func(conn net.Conn, reader *bufio.Reader) {
+		expectFrame(t, reader, testInitialize)
+		answer(conn, "1")
+		_, _ = reader.ReadString('\n')
+	}
+	t.Run("quick", func(t *testing.T) {
+		client := startFakeBrokerAdapter(t, lose, lose, lose, serve)
+		client.send(testInitialize)
+		assertAdapterError(t, client.receive(), float64(1), true, "connection_lost", restartAdvice)
+		if raw, err := client.reader.ReadBytes('\n'); len(raw) != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("unexpected trailing output: %s %v", raw, err)
+		}
+		if err := <-client.done; err == nil || !strings.Contains(err.Error(), "connection_lost") {
+			t.Fatalf("adapter did not give up: %v", err)
+		}
+	})
+	t.Run("after stable connections", func(t *testing.T) {
+		stable := adapterStableConnection
+		adapterStableConnection = 0
+		defer func() { adapterStableConnection = stable }()
+		client := startFakeBrokerAdapter(t, lose, lose, lose, serve)
+		client.send(testInitialize)
+		if response := client.receive(); response["result"] == nil {
+			t.Fatalf("losses of stable connections were counted: %v", response)
+		}
+		client.finish()
+	})
 }
 
 func TestAdapterFailureFlushIsBoundedWhenClientDoesNotRead(t *testing.T) {

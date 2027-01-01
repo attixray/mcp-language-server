@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,6 +68,10 @@ type Client struct {
 	// Files are currently opened by the LSP
 	openFiles   map[string]*OpenFileInfo
 	openFilesMu sync.RWMutex
+	fileUses    uint64 // Orders OpenFileInfo.used; guarded by openFilesMu.
+	keepOpen    atomic.Bool
+
+	versionedDiagnostics atomic.Bool
 }
 
 func NewClient(command string, args ...string) (*Client, error) {
@@ -355,6 +360,7 @@ type OpenFileInfo struct {
 	Version int32
 	URI     protocol.DocumentUri
 	Text    string
+	used    uint64
 }
 
 func (c *Client) OpenFile(ctx context.Context, filepath string) error {
@@ -380,9 +386,18 @@ func (c *Client) syncFile(ctx context.Context, filePath string, requireOpen bool
 	if err != nil {
 		return 0, false, fmt.Errorf("error reading file: %w", err)
 	}
-	c.openFilesMu.RLock()
+	c.openFilesMu.Lock()
 	previous := c.openFiles[string(uri)]
-	c.openFilesMu.RUnlock()
+	if !requireOpen { // A watcher notification is not a use.
+		c.fileUses++
+	}
+	used := c.fileUses
+	if previous != nil && requireOpen {
+		used = previous.used
+	} else if previous != nil {
+		previous.used = used
+	}
+	c.openFilesMu.Unlock()
 	if previous == nil && requireOpen {
 		return 0, false, fmt.Errorf("cannot notify change for unopened file: %s", filePath)
 	}
@@ -394,7 +409,7 @@ func (c *Client) syncFile(ctx context.Context, filePath string, requireOpen bool
 	if previous != nil {
 		version = previous.Version + 1
 	}
-	current := &OpenFileInfo{Version: version, URI: uri, Text: text}
+	current := &OpenFileInfo{Version: version, URI: uri, Text: text, used: used}
 	c.openFilesMu.Lock()
 	c.openFiles[string(uri)] = current
 	c.openFilesMu.Unlock()
@@ -451,6 +466,37 @@ func (c *Client) CloseFile(ctx context.Context, filePath string) error {
 		c.openFilesMu.Unlock()
 	}
 	return err
+}
+
+// CloseLeastRecentlyUsed closes documents until at most limit are open. Call it
+// only while no operation is using an open document.
+func (c *Client) CloseLeastRecentlyUsed(ctx context.Context, limit int) error {
+	if c.keepOpen.Load() {
+		return nil
+	}
+	uris := c.openURIs()
+	for _, uri := range uris[:max(0, len(uris)-limit)] {
+		if err := c.CloseFile(ctx, uri.Path()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// openURIs lists the open documents, least recently used first.
+func (c *Client) openURIs() []protocol.DocumentUri {
+	c.openFilesMu.RLock()
+	defer c.openFilesMu.RUnlock()
+	files := make([]*OpenFileInfo, 0, len(c.openFiles))
+	for _, file := range c.openFiles {
+		files = append(files, file)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].used < files[j].used })
+	uris := make([]protocol.DocumentUri, len(files))
+	for i, file := range files {
+		uris[i] = file.URI
+	}
+	return uris
 }
 
 func (c *Client) IsFileOpen(filepath string) bool {

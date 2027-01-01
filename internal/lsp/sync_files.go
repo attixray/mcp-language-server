@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"sort"
 
 	"github.com/isaacphi/mcp-language-server/internal/protocol"
 )
@@ -12,21 +11,14 @@ import (
 // SyncOpenFiles refreshes every open buffer before a workspace-wide mutation.
 // It returns the synchronized content for checking edits planned by the server.
 func (c *Client) SyncOpenFiles(ctx context.Context) (map[protocol.DocumentUri]string, error) {
-	c.openFilesMu.RLock()
-	files := make([]string, 0, len(c.openFiles))
-	for uri := range c.openFiles {
-		files = append(files, uri)
-	}
-	c.openFilesMu.RUnlock()
-	sort.Strings(files)
+	files := c.openURIs() // Refreshing in this order keeps the order of use.
 	snapshot := make(map[protocol.DocumentUri]string, len(files))
-	for _, name := range files {
-		uri := protocol.DocumentUri(name)
+	for _, uri := range files {
 		if err := c.OpenFile(ctx, uri.Path()); err != nil {
 			return nil, fmt.Errorf("cannot synchronize %s before rename: %w", uri, err)
 		}
 		c.openFilesMu.RLock()
-		info := c.openFiles[name]
+		info := c.openFiles[string(uri)]
 		if info != nil {
 			snapshot[uri] = info.Text
 		}

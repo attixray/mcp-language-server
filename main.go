@@ -63,7 +63,7 @@ func parseConfig() (*config, error) {
 	flag.BoolVar(&cfg.shared, "shared", true, "Share one supervised LSP per workspace and configuration")
 	flag.BoolVar(&cfg.brokerChild, "broker-child", false, "Internal: run the shared broker")
 	flag.StringVar(&cfg.brokerDir, "broker-dir", "", "Broker state directory (default: per-user cache)")
-	flag.DurationVar(&cfg.requestTimeout, "request-timeout", 60*time.Second, "Total tool deadline, including queue time")
+	flag.DurationVar(&cfg.requestTimeout, "request-timeout", 60*time.Second, "Tool deadline; applies separately to waiting in the queue and to execution")
 	flag.DurationVar(&cfg.initTimeout, "init-timeout", 120*time.Second, "LSP initialization deadline")
 	flag.DurationVar(&cfg.lockTimeout, "lock-timeout", 15*time.Second, "Broker owner lock wait deadline")
 	flag.DurationVar(&cfg.idleTimeout, "idle-timeout", 2*time.Minute, "Stop broker after last client disconnects")
@@ -165,6 +165,7 @@ func (s *mcpServer) initializeLSPContext(parent context.Context) error {
 			return fmt.Errorf("restore %s: %w", path, err)
 		}
 	}
+	s.supervisor.paths = nil // The client tracks them again, including later closes.
 	s.lifecycleMu.Lock()
 	s.watcherDone = make(chan struct{})
 	w, done := s.workspaceWatcher, s.watcherDone

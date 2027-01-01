@@ -278,3 +278,56 @@ func TestBrokerRetriesExitedStartupChild(t *testing.T) {
 		t.Fatalf("expected one failed and one successful startup: %v", pids)
 	}
 }
+
+func TestSupervisorClosesUnusedDocumentsAfterTheCall(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("BROKER_FAKE_ROOT", root)
+	s, err := newServer(&config{workspaceDir: root, lspCommand: os.Args[0], lspArgs: []string{"-test.run=^TestBrokerFakeLSP$"}, restartLimit: 3, brokerDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.cleanup()
+	if err = s.initializeLSP(); err != nil {
+		t.Fatal(err)
+	}
+	files := make([]string, maxOpenFiles+8)
+	for i := range files {
+		files[i] = filepath.Join(root, fmt.Sprintf("file%02d.go", i))
+		if err = os.WriteFile(files[i], []byte("content"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call := func(use []string) []string {
+		t.Helper()
+		result, err := s.supervisedTool(func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			for _, file := range use {
+				if err := s.currentClient().OpenFile(ctx, file); err != nil {
+					return nil, err
+				}
+			}
+			for _, file := range use {
+				if !s.currentClient().IsFileOpen(file) {
+					return nil, fmt.Errorf("document in use was closed: %s", file)
+				}
+			}
+			return mcp.NewToolResultText("ok"), nil
+		})(context.Background(), mcp.CallToolRequest{})
+		if err != nil || result.IsError {
+			t.Fatalf("call failed: %v %v", result, err)
+		}
+		return s.currentClient().OpenPaths()
+	}
+	if open := call(files); len(open) != maxOpenFiles {
+		t.Fatalf("%d documents stayed open", len(open))
+	}
+	if s.currentClient().IsFileOpen(files[7]) || !s.currentClient().IsFileOpen(files[8]) {
+		t.Fatal("closed documents were not the least recently used ones")
+	}
+	// A restart restores the open documents, and not the closed ones.
+	for range 2 {
+		s.currentClient().Abort()
+		if open := call(nil); len(open) != maxOpenFiles || s.currentClient().IsFileOpen(files[7]) {
+			t.Fatalf("restart restored %d documents", len(open))
+		}
+	}
+}
