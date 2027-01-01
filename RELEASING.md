@@ -1,7 +1,7 @@
 # Fork releases
 
 Pushing a new `v*` tag runs the **Release binaries** workflow. It tests core
-navigation on Windows, Linux and macOS, then builds a Windows x64 (`amd64`)
+navigation on Windows and Linux, then builds a Windows x64 (`amd64`)
 ZIP archive. A per-user Windows x64 `.exe` installer is also built from the
 verified ZIP, using
 the pinned Inno Setup compiler. It requires no Go runtime or administrator rights.
@@ -41,7 +41,7 @@ intentionally does not replace existing release assets.
 and packaging but creates no release. Download those test packages from the
 workflow's artifacts. The full CI workflow covers external-language integration
 tests and a Linux race-detector run. The release gate covers all internal tests,
-including filesystem watchers and stdio protocol tests on all three platforms.
+including filesystem watchers and stdio protocol tests, on Windows and Linux. macOS runs in CI only.
 
 No extra secrets are needed: only the publish job gets `contents: write`.
 The Go compiler version is pinned in the workflow. Update it deliberately.
