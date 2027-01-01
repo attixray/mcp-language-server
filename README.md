@@ -411,7 +411,7 @@ This is beta software. Please let me know by creating an issue if you run into a
 ## Building from source
 
 Install [Go](https://go.dev/doc/install) and Git. Use the Go version pinned in
-[CI](.github/workflows/go.yml) (currently `1.27.1`); [go.mod](go.mod) declares the
+[CI](.github/workflows/go.yml) (currently `1.27.5`); [go.mod](go.mod) declares the
 module's minimum Go version. These are build prerequisites for the bridge,
 not requirements for running a downloaded release binary.
 
