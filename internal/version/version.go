@@ -2,4 +2,4 @@
 package version
 
 // Version is overridden by the release packager to match the release tag.
-var Version = "1.0.0"
+var Version = "1.0.1"
